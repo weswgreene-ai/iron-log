@@ -33,6 +33,7 @@
   </style>
 </head>
 <body>
+<iframe id="ironLogBridge" title="IRON LOG server connection" aria-hidden="true" style="position:absolute;width:0;height:0;border:0;visibility:hidden" src="https://script.google.com/macros/s/AKfycbwR1y5ycCwasUICH6azcaQYmW9HWazb5-KkNWHr8G9KsfqzYgNxHVcD8pSoaeeRPaSC/exec?bridge=1"></iframe>
 <div id="authGate">
   <div class="auth-card">
     <div class="tag">YOUR TRAINING JOURNAL</div>
@@ -51,7 +52,6 @@
     </div>
   </div>
 </div>
-<iframe id="appsScriptBridge" title="IRON LOG secure data connection" aria-hidden="true" style="position:absolute;width:1px;height:1px;left:-9999px;border:0" src="https://script.google.com/macros/s/AKfycbwR1y5ycCwasUICH6azcaQYmW9HWazb5-KkNWHr8G9KsfqzYgNxHVcD8pSoaeeRPaSC/exec?bridge=1"></iframe>
 <header><div class="logo">IRON <span>LOG.</span></div><div class="row"><span class="auth-account" id="accountEmail"></span><button class="secondary" style="padding:7px 9px" onclick="signOutApp()">SIGN OUT</button></div></header>
 <main class="container">
 <section id="home">
@@ -247,31 +247,77 @@ const firebaseAuth = firebase.auth();
 let authToken = null;
 let creatingAccount = false;
 
-const bridgeFrame=document.getElementById('appsScriptBridge');
-const bridgePending=new Map();
-let bridgeReady=false;
-let bridgeRequestId=0;
+const IRON_LOG_BRIDGE_ORIGIN_RE = /^https:\/\/(?:[a-z0-9-]+\.)*googleusercontent\.com$/i;
+let ironLogBridgeReady = false;
+let ironLogBridgeQueue = [];
+let ironLogBridgeSequence = 0;
+const ironLogBridgePending = Object.create(null);
+
+function bridgeFailure(message){return new Error(message || 'The IRON LOG server connection failed.');}
+
+function postBridgeRequest(request){
+  const frame=document.getElementById('ironLogBridge');
+  if(!frame || !frame.contentWindow){
+    if(request.onFailure)request.onFailure(bridgeFailure('The IRON LOG server frame is unavailable.'));
+    return;
+  }
+  const id='ironlog-'+(++ironLogBridgeSequence)+'-'+Date.now();
+  ironLogBridgePending[id]=request;
+  request.timeout=setTimeout(()=>{
+    const pending=ironLogBridgePending[id];
+    if(!pending)return;
+    delete ironLogBridgePending[id];
+    if(pending.onFailure)pending.onFailure(bridgeFailure('The IRON LOG server did not respond. Check the Apps Script deployment and try again.'));
+  },20000);
+  frame.contentWindow.postMessage({type:'IRON_LOG_REQUEST',id,method:request.method,token:request.token,args:request.args},'*');
+}
+
+function flushBridgeQueue(){
+  if(!ironLogBridgeReady)return;
+  const queued=ironLogBridgeQueue.splice(0);
+  queued.forEach(postBridgeRequest);
+}
+
 window.addEventListener('message',event=>{
-  if(event.source!==bridgeFrame.contentWindow)return;
-  const origin=event.origin||'';
-  if(!(origin==='https://script.google.com'||origin.endsWith('.googleusercontent.com')))return;
+  const frame=document.getElementById('ironLogBridge');
+  if(!frame || event.source!==frame.contentWindow || !(event.origin==='https://script.google.com' || IRON_LOG_BRIDGE_ORIGIN_RE.test(event.origin)))return;
   const message=event.data||{};
-  if(message.type==='IRON_LOG_BRIDGE_READY'){bridgeReady=true;return;}
-  if(message.type!=='IRON_LOG_BRIDGE_RESULT'||!message.requestId)return;
-  const pending=bridgePending.get(message.requestId);
-  if(!pending)return;
-  bridgePending.delete(message.requestId);
-  clearTimeout(pending.timeout);
-  if(message.ok)pending.onSuccess&&pending.onSuccess(message.result);
-  else pending.onFailure&&pending.onFailure(new Error(message.error||'The server request failed.'));
+  if(message.type==='IRON_LOG_BRIDGE_READY'){
+    ironLogBridgeReady=true;
+    flushBridgeQueue();
+    return;
+  }
+  if(message.type!=='IRON_LOG_RESPONSE' || !message.id)return;
+  const request=ironLogBridgePending[message.id];
+  if(!request)return;
+  delete ironLogBridgePending[message.id];
+  clearTimeout(request.timeout);
+  if(message.error){if(request.onFailure)request.onFailure(bridgeFailure(message.error));}
+  else if(request.onSuccess)request.onSuccess(message.result);
 });
+
+function pingIronLogBridge(){
+  const frame=document.getElementById('ironLogBridge');
+  if(frame && frame.contentWindow)frame.contentWindow.postMessage({type:'IRON_LOG_BRIDGE_PING'},'*');
+}
+setInterval(()=>{if(!ironLogBridgeReady)pingIronLogBridge();},1000);
+
 function serverCall(method,args,onSuccess,onFailure){
-  if(!authToken){if(onFailure)onFailure(new Error('Please sign in again.'));return;}
-  if(!bridgeReady){if(onFailure)onFailure(new Error('Connecting to the IRON LOG server. Please wait a moment and try again.'));return;}
-  const requestId='iron-'+(++bridgeRequestId)+'-'+Date.now();
-  const timeout=setTimeout(()=>{bridgePending.delete(requestId);if(onFailure)onFailure(new Error('The server took too long to respond. Please try again.'));},30000);
-  bridgePending.set(requestId,{onSuccess,onFailure,timeout});
-  bridgeFrame.contentWindow.postMessage({type:'IRON_LOG_BRIDGE_REQUEST',requestId,method,args:[authToken,...args]},'*');
+  if(!authToken){if(onFailure)onFailure(bridgeFailure('Please sign in again.'));return;}
+  const request={method:method,args:Array.isArray(args)?args:[],token:authToken,onSuccess:onSuccess,onFailure:onFailure};
+  if(ironLogBridgeReady)postBridgeRequest(request);
+  else {
+    ironLogBridgeQueue.push(request);
+    const frame=document.getElementById('ironLogBridge');
+    if(frame && !frame.dataset.reloadAttempted){
+      frame.dataset.reloadAttempted='1';
+      frame.src=frame.src;
+    }
+    setTimeout(()=>{
+      const index=ironLogBridgeQueue.indexOf(request);
+      if(index!==-1){ironLogBridgeQueue.splice(index,1);if(onFailure)onFailure(bridgeFailure('Waiting for the IRON LOG server. Please refresh the app and try again.'));}
+    },25000);
+  }
 }
 function setAuthError(message){document.getElementById('authError').textContent=message||'';}
 function toggleAuthMode(){creatingAccount=!creatingAccount;document.getElementById('authSubmit').textContent=creatingAccount?'CREATE ACCOUNT':'SIGN IN';document.getElementById('authMode').textContent=creatingAccount?'Back to sign in':'Create account';document.getElementById('authIntro').textContent=creatingAccount?'Create an account to keep your workout history private.':'Sign in to access your training history.';document.getElementById('authPassword').autocomplete=creatingAccount?'new-password':'current-password';setAuthError('');}
