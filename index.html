@@ -315,7 +315,7 @@ function serverCall(method,args,onSuccess,onFailure){
     }
     setTimeout(()=>{
       const index=ironLogBridgeQueue.indexOf(request);
-      if(index!==-1){ironLogBridgeQueue.splice(index,1);if(onFailure)onFailure(bridgeFailure('Waiting for the IRON LOG server. Please refresh the app and try again.'));}
+      if(index!==-1){ironLogBridgeQueue.splice(index,1);if(onFailure)onFailure(bridgeFailure('The IRON LOG bridge did not become ready. Check that the Apps Script web app is deployed as Anyone and that the Bridge file is saved in the latest deployment.'));}
     },25000);
   }
 }
